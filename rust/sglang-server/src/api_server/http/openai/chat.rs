@@ -178,12 +178,65 @@ async fn chat_completions(
         );
     }
 
-    let tools = match tools {
+    let mut tools = match tools {
         Ok(tools) => tools,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
+    if let Some(messages) = raw.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            let is_dev_or_root = message["role"].as_str().is_some_and(|role| {
+                role.eq_ignore_ascii_case("developer") || role.eq_ignore_ascii_case("root")
+            });
+            if !is_dev_or_root {
+                continue;
+            }
+            let Some(msg_tools) = message.get("tools").and_then(Value::as_array) else {
+                continue;
+            };
+            for tool in msg_tools {
+                let func = if tool.get("function").is_some() {
+                    &tool["function"]
+                } else {
+                    tool
+                };
+                let Some(name) = func["name"].as_str() else {
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid message tool definition",
+                        false,
+                    );
+                };
+                let parameters = func
+                    .get("parameters")
+                    .filter(|p| !p.is_null())
+                    .cloned()
+                    .map(|mut p| {
+                        sglang_processor::prepare_tool_schema(&mut p);
+                        p
+                    });
+                tools.push(ToolDefinition {
+                    name: name.to_owned(),
+                    parameters,
+                    strict: func.get("strict").and_then(Value::as_bool),
+                });
+            }
+        }
+    }
     let tools_enabled = !tools.is_empty() && tool_choice != DynamoToolChoice::None;
     let is_beam_tools = state.server_args.tool_call_parser.as_deref() == Some("beam");
+    if is_beam_tools
+        && tools.iter().any(|tool| {
+            tool.parameters
+                .as_ref()
+                .is_some_and(|p| !sglang_processor::is_valid_tool_schema(p))
+        })
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid tool parameters schema",
+            false,
+        );
+    }
     let json_response_format = matches!(
         request.response_format,
         Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
@@ -323,11 +376,23 @@ async fn chat_completions(
     let prompt_stub_tokens = chat_model.unreported_prompt_tokens() as u32;
     let gemma4_reasoning_prefilled = rendered.continuation.is_empty()
         && prompt_opens_gemma4_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+    let is_beam_reasoning = reasoning_parser.as_deref() == Some("beam");
+    let beam_grammar_start = (is_beam_reasoning && json_response_format).then(|| {
+        if force_reasoning == Some(false) {
+            sglang_processor::BeamGrammarStart::FromStart
+        } else {
+            sglang_processor::BeamGrammarStart::AfterReasoning
+        }
+    });
+    let rendered_prefix =
+        is_beam_reasoning.then(|| format!("{}{}", rendered.prompt.as_str(), rendered.continuation));
     let reasoning_options = ReasoningOptions {
         force_reasoning: gemma4_reasoning_prefilled
             .then_some(true)
             .or(force_reasoning),
         previous_content,
+        rendered_prefix,
+        beam_grammar_start,
         ..Default::default()
     };
     let mut prompt = Some(Box::new(rendered));

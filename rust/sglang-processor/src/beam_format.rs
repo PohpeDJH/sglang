@@ -18,6 +18,9 @@ pub(crate) const THINK_CLOSES: &[&str] = &[
 ];
 #[cfg(feature = "openai")]
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
+#[cfg(not(feature = "openai"))]
+#[allow(dead_code)]
+pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];
 const TOOL_OPEN_PREFIX: &str = " to=";
@@ -1774,4 +1777,100 @@ pub(crate) fn beam_json_answer_structural_tag(
         "format": st_sequence(elements),
     });
     Ok(Some(python_json(&tag, true)))
+}
+
+fn closes_match(value: Option<&Value>, allowed: &[&str], required: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let strings: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => return false,
+    };
+    !strings.is_empty()
+        && strings.iter().all(|s| allowed.contains(s))
+        && required.is_none_or(|req| strings.contains(&req))
+}
+
+/// Verify that any checkpoint-defined `response_template` in `tokenizer_config.json`
+/// uses Beam's Harmony delimiters. Returns `Err` when the checkpoint declares custom
+/// delimiters (e.g. `<think>` / `<answer>`) that the Rust Beam parser does not support.
+pub fn validate_beam_response_template(
+    tokenizer_path: &str,
+    revision: Option<&str>,
+) -> Result<(), String> {
+    let Some(path) =
+        crate::model_files::resolve_model_file(tokenizer_path, revision, "tokenizer_config.json")
+    else {
+        return Ok(());
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(());
+    };
+    let Some(template) = config.get("response_template").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(anchor) = template.get("start_anchor_pattern").and_then(Value::as_str)
+        && anchor != r"<\|start\|>assistant"
+    {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    let Some(fields) = template.get("fields").and_then(Value::as_object) else {
+        return Err(
+            "checkpoint response_template is missing fields required by the Rust Beam parser"
+                .into(),
+        );
+    };
+    let thinking_ok = fields
+        .get("thinking")
+        .and_then(Value::as_object)
+        .is_some_and(|t| {
+            t.get("open").and_then(Value::as_str) == Some(THINK_OPEN)
+                && closes_match(t.get("close"), THINK_CLOSES, Some(THINK_END))
+        });
+    let content_ok = fields
+        .get("content")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.get("open").and_then(Value::as_str) == Some(CONTENT_OPEN)
+                && closes_match(c.get("close"), CONTENT_CLOSES, None)
+        });
+    let tool_calls_ok = fields
+        .get("tool_calls")
+        .map(|tc| {
+            tc.as_object().is_some_and(|tc| {
+                tc.get("open_pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| {
+                        p.contains(TOOL_OPEN_PREFIX)
+                            && p.contains(r"<\|channel\|>analysis <\|constrain\|>xml<\|message\|>")
+                    })
+                    && closes_match(tc.get("close"), TOOL_CLOSES, None)
+                    && tc.get("content").and_then(Value::as_str) == Some("xml-inline")
+            })
+        })
+        .unwrap_or(true);
+    if !thinking_ok || !content_ok || !tool_calls_ok {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    Ok(())
 }

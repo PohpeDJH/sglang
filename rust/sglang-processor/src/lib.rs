@@ -35,7 +35,10 @@ mod tokenizer;
 mod tool_call;
 
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use beam_format::{BEAM_TOOL_CLOSE_TOKEN, prepend_beam_continuation_opener};
+pub use beam_format::{
+    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, prepend_beam_continuation_opener,
+    validate_beam_response_template,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -61,6 +64,8 @@ pub use render::{
     TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+pub use schema_types::{is_valid_tool_schema, prepare_tool_schema};
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::ReasoningOptions;
 #[cfg(feature = "tokenizer")]

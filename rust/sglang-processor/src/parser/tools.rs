@@ -55,7 +55,7 @@ pub fn chat_tool_definitions(
 
 fn definition(function: FunctionObject) -> ToolDefinition {
     let parameters = function.parameters.map(|mut parameters| {
-        crate::schema_types::normalize_json_schema_types(&mut parameters);
+        crate::schema_types::prepare_tool_schema(&mut parameters);
         parameters
     });
     ToolDefinition {

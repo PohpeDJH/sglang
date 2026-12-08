@@ -226,6 +226,9 @@ fn render_chat_prompt(
         {
             return Err((INVALID_BODY, "invalid chat message".into()));
         }
+        if let Err(message) = sglang_processor::openai::validate_beam_tokenize_request(&body) {
+            return Err((BAD_REQUEST, message));
+        }
         let (prompt, mut continuation) = formatter
             .render_request_with_generation_prompt(
                 body,
@@ -255,6 +258,27 @@ fn render_chat_prompt(
             BAD_REQUEST,
             "image, audio, video, and file message content is not supported".into(),
         ));
+    }
+    let tool_choice = sglang_processor::dynamo_tool_choice(&request.tool_choice);
+    let tools =
+        sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages)
+            .map_err(|error| (BAD_REQUEST, error.to_string()))?;
+    match &tool_choice {
+        sglang_processor::dynamo_parsers::ToolChoice::Required if tools.is_empty() => {
+            return Err((
+                BAD_REQUEST,
+                "Tools cannot be empty if tool choice is set to required.".into(),
+            ));
+        }
+        sglang_processor::dynamo_parsers::ToolChoice::Named(name)
+            if !tools.iter().any(|tool| &tool.name == name) =>
+        {
+            return Err((
+                BAD_REQUEST,
+                format!("tool named \"{name}\" in tool_choice is not present in tools"),
+            ));
+        }
+        _ => {}
     }
     render_chat_with_generation_prompt(
         formatter,
