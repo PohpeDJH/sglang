@@ -8,8 +8,9 @@ use super::{OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::beam_format::{
     BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
     CONTENT_OPEN, REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag_for_prefix,
-    beam_json_answer_structural_tag, beam_json_param_keys, beam_starts_message,
-    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, settle_beam_stop,
+    beam_json_answer_structural_tag, beam_json_call_array_schema, beam_json_param_keys,
+    beam_starts_message, beam_tool_choice_structural_tag_opt, beam_turn_structural_tag,
+    settle_beam_stop,
 };
 
 pub(super) enum BeamToolChoice {
@@ -76,6 +77,7 @@ pub(super) struct BeamLowering {
     pub(super) clear_require_reasoning: bool,
     pub(super) constrained: bool,
     pub(super) skip_tool_extraction: bool,
+    pub(super) json_call_array: bool,
     pub(super) json_keys: HashMap<String, HashSet<String>>,
     pub(super) grammar_start: Option<BeamGrammarStart>,
     pub(super) prompt_prefix: String,
@@ -191,6 +193,7 @@ pub(super) fn lower(
     let starts_message = beam_starts_message(&prompt_prefix);
     let mut grammar_start: Option<BeamGrammarStart> = None;
     let mut tool_grammar = false;
+    let mut json_call_array = false;
     let mut clear_require_reasoning = false;
 
     let extract_tools = || -> Vec<(&str, Option<&Value>, bool)> {
@@ -268,13 +271,27 @@ pub(super) fn lower(
         }
         let include_thinking =
             ctx.thinking && ctx.reasoning_parser == Some("beam") && starts_message;
-        let tag = beam_tool_choice_structural_tag_opt(&selected, parallel, include_thinking)
-            .map_err(|_| Unsupported("invalid_request"))?
-            .ok_or(Unsupported("tool_choice"))?;
-        sampling.structural_tag = Some(tag);
-        tool_grammar = true;
-        if include_thinking {
-            set_reasoning_in_grammar(sampling);
+        if let Some(tag) =
+            beam_tool_choice_structural_tag_opt(&selected, parallel, include_thinking)
+                .map_err(|_| Unsupported("invalid_request"))?
+        {
+            sampling.structural_tag = Some(tag);
+            tool_grammar = true;
+            if include_thinking {
+                set_reasoning_in_grammar(sampling);
+            }
+        } else {
+            // Fall back to Python's JSON call-array schema when strict constraints
+            // cannot compile into Beam XML tags (e.g. string minLength).
+            sampling.json_schema = Some(beam_json_call_array_schema(&selected, parallel));
+            json_call_array = true;
+            if ctx.reasoning_parser == Some("beam") {
+                grammar_start = Some(if ctx.thinking {
+                    BeamGrammarStart::AfterReasoning
+                } else {
+                    BeamGrammarStart::FromStart
+                });
+            }
         }
     } else if ctx.reasoning_parser == Some("beam")
         && ctx.thinking
@@ -375,6 +392,7 @@ pub(super) fn lower(
         clear_require_reasoning,
         constrained,
         skip_tool_extraction,
+        json_call_array,
         json_keys,
         grammar_start,
         prompt_prefix,

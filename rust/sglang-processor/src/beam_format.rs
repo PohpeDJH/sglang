@@ -576,7 +576,7 @@ pub(crate) fn find_beam_tool_closer(
     None
 }
 
-pub(crate) fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
+pub fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
     let mut out = HashMap::new();
     for tool in tools {
         let func = tool.get("function").unwrap_or(tool);
@@ -1610,7 +1610,7 @@ fn strict_xml_arguments(parameters: &Value) -> Result<Option<Value>, String> {
 }
 
 #[cfg(feature = "openai")]
-pub(crate) const REASONING_IN_GRAMMAR_KEY: &str = "__sglang_reasoning_in_grammar";
+pub const REASONING_IN_GRAMMAR_KEY: &str = "__sglang_reasoning_in_grammar";
 
 #[cfg(feature = "openai")]
 fn escape_regex_literal(text: &str) -> String {
@@ -1752,6 +1752,77 @@ pub(crate) fn beam_turn_structural_tag(
 }
 
 #[cfg(feature = "openai")]
+pub(crate) fn beam_json_call_array_schema(
+    tools: &[(&str, Option<&Value>, bool)],
+    parallel_tool_calls: bool,
+) -> String {
+    let schemas: Vec<Value> = tools
+        .iter()
+        .map(|(name, params, _)| {
+            let parameters = params
+                .filter(|p| !p.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            json!({
+                "properties": {
+                    "name": {"type": "string", "enum": [name]},
+                    "parameters": parameters,
+                },
+                "required": ["name", "parameters"],
+            })
+        })
+        .collect();
+    let items = if schemas.len() == 1 {
+        schemas.into_iter().next().expect("one schema")
+    } else {
+        json!({"type": "object", "anyOf": schemas})
+    };
+    let mut schema = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": items,
+    });
+    if !parallel_tool_calls {
+        schema["maxItems"] = json!(1);
+    }
+    for key in ["$defs", "definitions"] {
+        let mut merged = Map::new();
+        for (_, params, _) in tools {
+            if let Some(defs) = params.and_then(|p| p.get(key)).and_then(Value::as_object) {
+                for (def_name, def_val) in defs {
+                    merged
+                        .entry(def_name.clone())
+                        .or_insert_with(|| def_val.clone());
+                }
+            }
+        }
+        if !merged.is_empty() {
+            schema[key] = Value::Object(merged);
+        }
+    }
+    python_json(&schema, true)
+}
+
+/// Build Beam's JSON-answer structural tag for the typed chat route, mirroring
+/// `openai/chat/beam.rs` so `x-sglext-return-input-ids` preserves the same grammar.
+#[cfg(feature = "openai")]
+pub fn beam_json_answer_grammar(
+    schema_json: &str,
+    tools: &[(&str, Option<&Value>, bool)],
+    parallel_tool_calls: bool,
+    rendered_prefix: &str,
+) -> Result<Option<(String, bool)>, ProcessorError> {
+    let mut from_start = beam_starts_message(rendered_prefix);
+    let mut tag =
+        beam_json_answer_structural_tag(schema_json, tools, parallel_tool_calls, from_start)?;
+    if tag.is_none() && from_start {
+        from_start = false;
+        tag = beam_json_answer_structural_tag(schema_json, tools, parallel_tool_calls, false)?;
+    }
+    Ok(tag.map(|tag| (tag, from_start)))
+}
+
+#[cfg(feature = "openai")]
 pub(crate) fn beam_json_answer_structural_tag(
     schema_json: &str,
     tools: &[(&str, Option<&Value>, bool)],
@@ -1854,15 +1925,46 @@ pub fn validate_beam_response_template(
     let tool_calls_ok = fields
         .get("tool_calls")
         .map(|tc| {
+            const BEAM_TAG_PATTERN: &str = concat!(
+                r#"<rfl:parameter name="(?P<key>[^"]+)">\n"#,
+                r#"(?P<value>.*?)\n"#,
+                r#"(?:</rfl:parameter>|(?=<rfl:parameter name="))"#,
+            );
             tc.as_object().is_some_and(|tc| {
-                tc.get("open_pattern")
+                let open_ok = tc
+                    .get("open_pattern")
                     .and_then(Value::as_str)
                     .is_some_and(|p| {
                         p.contains(TOOL_OPEN_PREFIX)
                             && p.contains(r"<\|channel\|>analysis <\|constrain\|>xml<\|message\|>")
-                    })
-                    && closes_match(tc.get("close"), TOOL_CLOSES, None)
-                    && tc.get("content").and_then(Value::as_str) == Some("xml-inline")
+                    });
+                let close_ok = closes_match(tc.get("close"), TOOL_CLOSES, None);
+                let content_ok = tc.get("content").and_then(Value::as_str) == Some("xml-inline");
+                let args_ok = tc
+                    .get("content_args")
+                    .and_then(Value::as_object)
+                    .is_some_and(|a| {
+                        let tag_ok =
+                            a.get("tag_pattern").and_then(Value::as_str) == Some(BEAM_TAG_PATTERN);
+                        let vp_ok = a.get("value_parser").is_none_or(|vp| {
+                            vp.as_object().is_some_and(|vp| {
+                                vp.get("name").and_then(Value::as_str) == Some("text")
+                                    && vp
+                                        .get("args")
+                                        .and_then(|va| va.get("strip"))
+                                        .and_then(Value::as_bool)
+                                        != Some(true)
+                            })
+                        });
+                        tag_ok && vp_ok
+                    });
+                let transform_ok = tc.get("transform").is_none_or(|t| {
+                    t.get("type").and_then(Value::as_str) == Some("function")
+                        && t.pointer("/function/name").and_then(Value::as_str) == Some("{name}")
+                        && t.pointer("/function/arguments").and_then(Value::as_str)
+                            == Some("{content}")
+                });
+                open_ok && close_ok && content_ok && args_ok && transform_ok
             })
         })
         .unwrap_or(true);

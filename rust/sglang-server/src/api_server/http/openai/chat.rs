@@ -182,17 +182,26 @@ async fn chat_completions(
         Ok(tools) => tools,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
+    let mut has_message_tools = false;
     if let Some(messages) = raw.get("messages").and_then(Value::as_array) {
         for message in messages {
-            let is_dev_or_root = message["role"].as_str().is_some_and(|role| {
-                role.eq_ignore_ascii_case("developer") || role.eq_ignore_ascii_case("root")
-            });
-            if !is_dev_or_root {
+            let role = message["role"].as_str().unwrap_or_default();
+            let is_host = role.eq_ignore_ascii_case("system")
+                || role.eq_ignore_ascii_case("developer")
+                || role.eq_ignore_ascii_case("root");
+            if !is_host {
                 continue;
             }
             let Some(msg_tools) = message.get("tools").and_then(Value::as_array) else {
                 continue;
             };
+            if msg_tools.is_empty() {
+                continue;
+            }
+            has_message_tools = true;
+            if role.eq_ignore_ascii_case("system") {
+                continue;
+            }
             for tool in msg_tools {
                 let func = if tool.get("function").is_some() {
                     &tool["function"]
@@ -220,6 +229,17 @@ async fn chat_completions(
                     strict: func.get("strict").and_then(Value::as_bool),
                 });
             }
+        }
+    }
+    if has_message_tools {
+        let unique: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t.name.as_str()).collect();
+        if unique.len() != tools.len() {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Tool names must be unique across request and message tools.",
+                false,
+            );
         }
     }
     let tools_enabled = !tools.is_empty() && tool_choice != DynamoToolChoice::None;
@@ -254,11 +274,13 @@ async fn chat_completions(
             false,
         );
     }
-    let bare_json_beam = is_beam_tools && json_response_format;
-    let parser = (tools_enabled && !bare_json_beam)
+    let sampling_parser = (tools_enabled && !is_beam_tools)
         .then(|| state.server_args.tool_call_parser.clone())
         .flatten();
-    if tools_enabled && !bare_json_beam && parser.is_none() {
+    let mut parser = (tools_enabled && !(is_beam_tools && json_response_format))
+        .then(|| state.server_args.tool_call_parser.clone())
+        .flatten();
+    if tools_enabled && !is_beam_tools && parser.is_none() {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "tool calls require --tool-call-parser",
@@ -322,7 +344,7 @@ async fn chat_completions(
     let mut sampling = match chat_sampling(
         &request,
         SamplingDefaults::CHAT,
-        parser.as_deref(),
+        sampling_parser.as_deref(),
         &tool_choice,
         tools_slice,
         request.parallel_tool_calls,
@@ -340,6 +362,77 @@ async fn chat_completions(
     if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) {
         sampling.skip_special_tokens = false;
     }
+
+    let is_beam_reasoning = reasoning_parser.as_deref() == Some("beam");
+    let rendered_prefix =
+        is_beam_reasoning.then(|| format!("{}{}", rendered.prompt.as_str(), rendered.continuation));
+    let mut beam_grammar_start = None;
+    let mut beam_constrained = false;
+    if is_beam_reasoning
+        && sampling.structural_tag.is_none()
+        && let Some(schema) = sampling.json_schema.clone().filter(|s| !s.is_empty())
+    {
+        if force_reasoning == Some(false) {
+            beam_grammar_start = Some(sglang_processor::BeamGrammarStart::FromStart);
+        } else {
+            let beam_tools: Vec<(&str, Option<&Value>, bool)> = if tools_enabled && is_beam_tools {
+                tools_slice
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.name.as_str(),
+                            t.parameters.as_ref(),
+                            t.strict.unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            match sglang_processor::beam_json_answer_grammar(
+                &schema,
+                &beam_tools,
+                request.parallel_tool_calls.unwrap_or(true),
+                rendered_prefix.as_deref().unwrap_or_default(),
+            ) {
+                Ok(Some((tag, from_start))) => {
+                    sampling.json_schema = None;
+                    sampling.structural_tag = Some(tag);
+                    beam_grammar_start = Some(sglang_processor::BeamGrammarStart::AtAnswer);
+                    beam_constrained = true;
+                    if tools_enabled && is_beam_tools {
+                        parser = state.server_args.tool_call_parser.clone();
+                    }
+                    if from_start {
+                        sampling.custom_params.get_or_insert_default().insert(
+                            sglang_processor::REASONING_IN_GRAMMAR_KEY.into(),
+                            crate::message::sampling::CustomParamValue::Bool(true),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    beam_grammar_start = Some(sglang_processor::BeamGrammarStart::AfterReasoning);
+                }
+                Err(error) => {
+                    return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+                }
+            }
+        }
+    }
+    let beam_json_keys = if beam_constrained && is_beam_tools {
+        let defs: Vec<Value> = tools_slice
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {"name": t.name, "parameters": t.parameters},
+                })
+            })
+            .collect();
+        sglang_processor::beam_json_param_keys(&defs)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     let stream = request.stream.unwrap_or(false);
     let prompt_count = 1;
@@ -376,22 +469,14 @@ async fn chat_completions(
     let prompt_stub_tokens = chat_model.unreported_prompt_tokens() as u32;
     let gemma4_reasoning_prefilled = rendered.continuation.is_empty()
         && prompt_opens_gemma4_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
-    let is_beam_reasoning = reasoning_parser.as_deref() == Some("beam");
-    let beam_grammar_start = (is_beam_reasoning && json_response_format).then(|| {
-        if force_reasoning == Some(false) {
-            sglang_processor::BeamGrammarStart::FromStart
-        } else {
-            sglang_processor::BeamGrammarStart::AfterReasoning
-        }
-    });
-    let rendered_prefix =
-        is_beam_reasoning.then(|| format!("{}{}", rendered.prompt.as_str(), rendered.continuation));
     let reasoning_options = ReasoningOptions {
         force_reasoning: gemma4_reasoning_prefilled
             .then_some(true)
             .or(force_reasoning),
         previous_content,
         rendered_prefix,
+        beam_constrained,
+        beam_json_keys,
         beam_grammar_start,
         ..Default::default()
     };
@@ -521,13 +606,19 @@ pub(super) async fn prepare_chat_request(
             false,
         ));
     };
-    let rendered = prepare_chat_prompt(
+    let mut rendered = prepare_chat_prompt(
         formatter,
         body,
         &mut request,
         &state.server_args.default_chat_template_kwargs,
     )
     .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if state.server_args.reasoning_parser.as_deref() == Some("beam") {
+        sglang_processor::prepend_beam_continuation_opener(
+            rendered.prompt.as_str(),
+            &mut rendered.continuation,
+        );
+    }
     Ok((request, rendered))
 }
 

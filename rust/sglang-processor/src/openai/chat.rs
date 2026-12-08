@@ -482,7 +482,8 @@ pub fn lower_chat_with_prompt(
     } else {
         beam::BeamToolChoice::Auto
     };
-    let mut tool_definitions = effective_tool_definitions(&raw, is_beam_tools)?;
+    let (mut tool_definitions, has_message_tools) =
+        effective_tool_definitions(&raw, is_beam_tools)?;
     if let Some(definitions) = tool_definitions.as_mut() {
         for tool in definitions.iter_mut() {
             if let Some(params) = tool.pointer_mut("/function/parameters") {
@@ -493,6 +494,7 @@ pub fn lower_chat_with_prompt(
     let tools = request_tools(
         &raw,
         tool_definitions.as_deref(),
+        has_message_tools,
         is_beam_tools,
         &beam_tool_choice,
     )?;
@@ -655,6 +657,10 @@ pub fn lower_chat_with_prompt(
     }
     if beam_lowered.skip_tool_extraction {
         tool_parsing = None;
+    } else if beam_lowered.json_call_array
+        && let Some((parser_name, _)) = tool_parsing.as_mut()
+    {
+        *parser_name = "__beam_json_array".into();
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
@@ -725,12 +731,13 @@ fn is_tool_host_role(message: &Value) -> bool {
 fn effective_tool_definitions(
     raw: &Map<String, Value>,
     include_message_tools: bool,
-) -> Result<Option<Vec<Value>>, Unsupported> {
+) -> Result<(Option<Vec<Value>>, bool), Unsupported> {
     let mut definitions = match raw.get("tools") {
         None | Some(Value::Null) => None,
         Some(Value::Array(tools)) => Some(tools.clone()),
         Some(_) => return Err(Unsupported("invalid_request")),
     };
+    let mut has_message_tools = false;
     if include_message_tools && let Some(messages) = raw.get("messages").and_then(Value::as_array) {
         for message in messages {
             if !is_tool_host_role(message) {
@@ -739,6 +746,7 @@ fn effective_tool_definitions(
             match message.get("tools") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(tools)) if !tools.is_empty() => {
+                    has_message_tools = true;
                     definitions
                         .get_or_insert_with(Vec::new)
                         .extend(tools.iter().cloned());
@@ -748,34 +756,75 @@ fn effective_tool_definitions(
             }
         }
     }
-    Ok(definitions)
+    Ok((definitions, has_message_tools))
 }
 
-/// Validate `tool_choice` and tool parameter schemas on a Beam `/v1/tokenize`
-/// chat request, matching `_validate_request` (`serving_chat.py`).
+/// Validate `tool_choice` and tool definitions on a Beam `/v1/tokenize`
+/// chat request, matching `_validate_request` (`serving_chat.py`) without
+/// chat-lowering restrictions (e.g. accepts `defer_loading: bool`).
 pub fn validate_beam_tokenize_request(body: &Value) -> Result<(), String> {
     let Some(raw) = body.as_object() else {
         return Err("request body must be an object".into());
     };
+    if raw
+        .get("parallel_tool_calls")
+        .is_some_and(|p| !p.is_boolean() && !p.is_null())
+    {
+        return Err("parallel_tool_calls must be a boolean".into());
+    }
     let beam_choice =
         beam::parse_tool_choice(raw.get("tool_choice")).map_err(|_| "invalid tool_choice")?;
-    let mut definitions = effective_tool_definitions(raw, true)
+    let (mut definitions, has_message_tools) = effective_tool_definitions(raw, true)
         .map_err(|_| "tools must be a list of tool definitions")?;
-    if let Some(definitions) = definitions.as_mut() {
-        for tool in definitions.iter_mut() {
-            if let Some(params) = tool.pointer_mut("/function/parameters") {
-                crate::schema_types::prepare_tool_schema(params);
+    let Some(definitions) = definitions.as_mut() else {
+        beam::validate_tool_choice(&beam_choice, None).map_err(|_| "invalid tool_choice")?;
+        return Ok(());
+    };
+    let mut names = Vec::with_capacity(definitions.len());
+    for tool in definitions.iter_mut() {
+        if let Some(params) = tool.pointer_mut("/function/parameters")
+            && !params.is_null()
+        {
+            crate::schema_types::prepare_tool_schema(params);
+            if !params.is_object() || !crate::schema_types::is_valid_tool_schema(params) {
+                return Err("invalid tool parameters schema".into());
             }
         }
+        let Some(function) = tool.get("function").and_then(Value::as_object) else {
+            return Err("invalid tool definition".into());
+        };
+        let well_formed = tool.get("type").is_none_or(Value::is_string)
+            && tool
+                .get("defer_loading")
+                .is_none_or(|d| d.is_boolean() || d.is_null())
+            && function
+                .get("defer_loading")
+                .is_none_or(|d| d.is_boolean() || d.is_null())
+            && function
+                .get("strict")
+                .is_none_or(|s| s.is_boolean() || s.is_null())
+            && function
+                .get("description")
+                .is_none_or(|d| d.is_string() || d.is_null());
+        let (true, Some(name)) = (well_formed, function.get("name").and_then(Value::as_str)) else {
+            return Err("invalid tool definition".into());
+        };
+        names.push(name.to_owned());
     }
-    request_tools(raw, definitions.as_deref(), true, &beam_choice)
-        .map(|_| ())
-        .map_err(|Unsupported(reason)| format!("invalid {reason}"))
+    if has_message_tools {
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        if unique.len() != names.len() {
+            return Err("Tool names must be unique across request and message tools.".into());
+        }
+    }
+    beam::validate_tool_choice(&beam_choice, Some(&names))
+        .map_err(|_| "invalid tool_choice".to_owned())
 }
 
 fn request_tools(
     raw: &Map<String, Value>,
     tool_definitions: Option<&[Value]>,
+    has_message_tools: bool,
     is_beam: bool,
     beam_choice: &beam::BeamToolChoice,
 ) -> Result<Option<Vec<String>>, Unsupported> {
@@ -820,6 +869,12 @@ fn request_tools(
             return Err(Unsupported("tool_definition"));
         };
         names.push(name.to_owned());
+    }
+    if has_message_tools {
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        if unique.len() != names.len() {
+            return Err(Unsupported("invalid_request"));
+        }
     }
     if is_beam {
         beam::validate_tool_choice(beam_choice, Some(&names))?;

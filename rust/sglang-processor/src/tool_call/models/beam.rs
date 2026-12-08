@@ -441,3 +441,129 @@ impl ToolDetector for BeamToolDetector {
         !self.incomplete_calls.is_empty()
     }
 }
+
+/// Parser for JSON call-array fallback output (`[{"name": ..., "parameters": ...}]`)
+/// used when a required/named strict Beam tool cannot compile into XML structural tags.
+#[derive(Debug, Default)]
+pub(crate) struct JsonArrayToolDetector {
+    buf: String,
+    scan_pos: usize,
+    in_array: bool,
+    emitted: i64,
+}
+
+fn json_call_item(index: i64, value: &Value) -> Option<ToolCallItem> {
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.to_owned();
+    let params = obj.get("parameters")?;
+    let parameters = crate::py::python_json(params, true);
+    Some(ToolCallItem {
+        tool_index: index,
+        name,
+        parameters,
+    })
+}
+
+fn next_complete_json_object(src: &str, mut pos: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return None;
+    }
+    let start = pos;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((start, pos + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+impl ToolDetector for JsonArrayToolDetector {
+    fn has_tool_call(&self, text: &str) -> bool {
+        !text.trim().is_empty()
+    }
+
+    fn parse_non_stream(&self, text: &str) -> Parsed {
+        let trimmed = text.trim();
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return (text.to_owned(), Vec::new());
+        };
+        let items: Vec<ToolCallItem> = match &value {
+            Value::Array(arr) => arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| json_call_item(i as i64, v))
+                .collect(),
+            Value::Object(_) => json_call_item(0, &value).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            (text.to_owned(), Vec::new())
+        } else {
+            (String::new(), items)
+        }
+    }
+
+    fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
+        self.buf.push_str(text);
+        let mut calls = Vec::new();
+        if !self.in_array {
+            let trimmed_start = self.buf[self.scan_pos..]
+                .find(|c: char| !c.is_whitespace())
+                .map(|off| self.scan_pos + off);
+            if let Some(pos) = trimmed_start
+                && self.buf.as_bytes()[pos] == b'['
+            {
+                self.in_array = true;
+                self.scan_pos = pos + 1;
+            }
+        }
+        if self.in_array {
+            while let Some((start, end)) = next_complete_json_object(&self.buf, self.scan_pos) {
+                if let Ok(val) = serde_json::from_str::<Value>(&self.buf[start..end])
+                    && let Some(item) = json_call_item(self.emitted, &val)
+                {
+                    calls.push(item);
+                    self.emitted += 1;
+                }
+                self.scan_pos = end;
+            }
+        }
+        if flush && self.emitted == 0 && !self.buf.trim().is_empty() {
+            let (normal, parsed) = self.parse_non_stream(&self.buf);
+            if !parsed.is_empty() {
+                self.emitted += parsed.len() as i64;
+                calls.extend(parsed);
+                return (normal, calls);
+            }
+            return (normal, calls);
+        }
+        (String::new(), calls)
+    }
+}

@@ -39,6 +39,8 @@ pub use beam_format::{
     BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, prepend_beam_continuation_opener,
     validate_beam_response_template,
 };
+#[cfg(feature = "openai")]
+pub use beam_format::{REASONING_IN_GRAMMAR_KEY, beam_json_answer_grammar, beam_json_param_keys};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
