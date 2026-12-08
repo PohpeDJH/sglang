@@ -13,7 +13,7 @@ pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 #[cfg(feature = "openai")]
 use crate::beam_format;
-use crate::beam_format::BeamGrammarStart;
+use crate::beam_format::{BeamGrammarStart, BeamStopSettlementConfig};
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
 
@@ -36,6 +36,8 @@ pub struct ReasoningOptions {
     /// Where a constrained JSON-schema grammar begins in a Beam response
     /// (`parser/response_template.py:GRAMMAR_*`).
     pub beam_grammar_start: Option<BeamGrammarStart>,
+    /// Beam stop-token settlement config for constrained/grammar turns.
+    pub beam_settlement: Option<Box<BeamStopSettlementConfig>>,
 }
 
 impl Default for ReasoningOptions {
@@ -49,6 +51,7 @@ impl Default for ReasoningOptions {
             beam_constrained: false,
             beam_json_keys: HashMap::new(),
             beam_grammar_start: None,
+            beam_settlement: None,
         }
     }
 }

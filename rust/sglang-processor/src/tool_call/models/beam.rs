@@ -436,7 +436,6 @@ impl ToolDetector for BeamToolDetector {
         (normal, calls)
     }
 
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         !self.incomplete_calls.is_empty()
     }
@@ -449,6 +448,7 @@ impl ToolDetector for BeamToolDetector {
 pub(crate) struct JsonArrayToolDetector {
     buf: String,
     cursor: usize,
+    consumed: usize,
     in_array: bool,
     tool_index: i64,
     obj_start: Option<usize>,
@@ -492,6 +492,31 @@ impl JsonArrayToolDetector {
         self.params_start = None;
         self.params_end = None;
         self.params_sent = 0;
+    }
+
+    fn compact(&mut self) {
+        let n = self.consumed;
+        if n == 0 {
+            return;
+        }
+        self.buf.drain(..n);
+        self.cursor -= n;
+        if let Some(v) = &mut self.obj_start {
+            *v -= n;
+        }
+        if self.str_start >= n {
+            self.str_start -= n;
+        }
+        if let Some(v) = &mut self.params_start {
+            *v -= n;
+        }
+        if let Some(v) = &mut self.params_end {
+            *v -= n;
+        }
+        if self.params_sent >= n {
+            self.params_sent -= n;
+        }
+        self.consumed = 0;
     }
 
     fn flush_params(&mut self, calls: &mut Vec<ToolCallItem>, force: bool) {
@@ -607,8 +632,8 @@ impl JsonArrayToolDetector {
                         }
                         self.tool_index += 1;
                         self.reset_obj();
-                        self.buf.drain(..=self.cursor);
-                        self.cursor = 0;
+                        self.cursor += 1;
+                        self.consumed = self.cursor;
                         continue;
                     }
                 }
@@ -639,6 +664,7 @@ impl JsonArrayToolDetector {
             }
             self.cursor += 1;
         }
+        self.compact();
     }
 }
 
@@ -683,7 +709,6 @@ impl ToolDetector for JsonArrayToolDetector {
         (String::new(), calls)
     }
 
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         self.name_sent && self.depth >= 1
     }

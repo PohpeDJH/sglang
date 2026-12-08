@@ -36,8 +36,8 @@ mod tool_call;
 
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use beam_format::{
-    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, prepend_beam_continuation_opener,
-    validate_beam_response_template,
+    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
+    prepend_beam_continuation_opener, settle_beam_stop, validate_beam_response_template,
 };
 #[cfg(feature = "openai")]
 pub use beam_format::{

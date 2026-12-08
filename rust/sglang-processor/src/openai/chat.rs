@@ -678,6 +678,7 @@ pub fn lower_chat_with_prompt(
                 beam_constrained: beam_lowered.constrained,
                 beam_json_keys: beam_lowered.json_keys,
                 beam_grammar_start: beam_lowered.grammar_start,
+                beam_settlement: None,
             },
         });
     let history_tool_calls = request

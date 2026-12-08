@@ -311,7 +311,10 @@ where
                     });
                     choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                if choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                    && !detector.has_incomplete_calls()
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }

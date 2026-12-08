@@ -74,6 +74,11 @@ pub(super) struct ChatRequest {
     /// Python's `skip_special_tokens` request extension; absent keeps the
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
+    regex: Option<String>,
+    ebnf: Option<String>,
+    structural_tag: Option<String>,
+    no_stop_trim: Option<bool>,
+    stop_token_ids: Option<Vec<i64>>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -106,6 +111,11 @@ async fn chat_completions(
             ChatRequest {
                 request,
                 skip_special_tokens,
+                regex,
+                ebnf,
+                structural_tag,
+                no_stop_trim,
+                stop_token_ids,
                 routing,
                 ..
             },
@@ -345,8 +355,38 @@ async fn chat_completions(
     if let Some(skip_special_tokens) = skip_special_tokens {
         sampling.skip_special_tokens = skip_special_tokens;
     }
+    let mut needs_sampling_reverify = false;
+    if let Some(regex) = regex {
+        sampling.regex = Some(regex);
+        needs_sampling_reverify = true;
+    }
+    if let Some(ebnf) = ebnf {
+        sampling.ebnf = Some(ebnf);
+        needs_sampling_reverify = true;
+    }
+    if let Some(tag) = structural_tag {
+        sampling.structural_tag = Some(tag);
+        needs_sampling_reverify = true;
+    }
+    if let Some(no_stop_trim) = no_stop_trim {
+        sampling.no_stop_trim = no_stop_trim;
+    }
+    if let Some(ids) = stop_token_ids {
+        sampling.stop_token_ids.get_or_insert_default().extend(ids);
+        needs_sampling_reverify = true;
+    }
+    if needs_sampling_reverify
+        && let Err(error) = sampling.normalize(
+            state.server_args.skip_tokenizer_init,
+            state.server_args.model_config.vocab_size,
+        )
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+    }
 
-    if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) {
+    if chat_model.keeps_special_tokens(reasoning_parser.as_deref())
+        || (is_beam_tools && tools_enabled)
+    {
         sampling.skip_special_tokens = false;
     }
 
@@ -356,6 +396,7 @@ async fn chat_completions(
     let mut beam_grammar_start = None;
     let mut beam_constrained = false;
     let mut clear_require_reasoning = false;
+    let mut beam_settlement = None;
     if is_beam_reasoning || is_beam_tools {
         if is_beam_reasoning || (is_beam_tools && tools_enabled) {
             sampling.spaces_between_special_tokens = false;
@@ -428,18 +469,26 @@ async fn chat_completions(
         beam_grammar_start = plan.grammar_start;
         beam_constrained = plan.constrained;
         clear_require_reasoning = plan.clear_require_reasoning;
+        let call_token_id = is_beam_tools
+            .then(|| {
+                state
+                    .openai_chat
+                    .as_ref()
+                    .and_then(|chat| chat.token_id(sglang_processor::BEAM_TOOL_CLOSE_TOKEN))
+            })
+            .flatten();
+        let settlement = sglang_processor::BeamStopSettlementConfig {
+            tool_grammar: plan.tool_grammar,
+            grammar_start: plan.grammar_start,
+            no_stop_trim: sampling.no_stop_trim,
+            call_token_id,
+            caller_stop_token_ids: sampling.stop_token_ids.clone().unwrap_or_default(),
+            prompt_prefix: rendered_prefix.clone().unwrap_or_default(),
+        };
+        beam_settlement = settlement.active().then(|| Box::new(settlement));
     }
     let beam_json_keys = if beam_constrained && is_beam_tools {
-        let defs: Vec<Value> = tools_slice
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {"name": t.name, "parameters": t.parameters, "strict": t.strict},
-                })
-            })
-            .collect();
-        sglang_processor::beam_json_param_keys(&defs)
+        sglang_processor::beam_json_param_keys(&beam_tool_values(Some(tools_slice)))
     } else {
         std::collections::HashMap::new()
     };
@@ -488,6 +537,7 @@ async fn chat_completions(
         beam_constrained,
         beam_json_keys,
         beam_grammar_start,
+        beam_settlement,
         ..Default::default()
     };
     let mut prompt = Some(Box::new(rendered));
@@ -934,13 +984,34 @@ pub(crate) async fn unary_chat_response(
                 tool_parser,
                 tools,
             } => {
+                let settled;
+                let raw_text = if let Some(settlement) = reasoning_options.beam_settlement.as_ref()
+                {
+                    let mut text = output.text.clone();
+                    let tool_vals = beam_tool_values(tools.as_deref());
+                    sglang_processor::settle_beam_stop(
+                        settlement,
+                        &mut text,
+                        &output.text,
+                        output
+                            .finish_reason
+                            .as_ref()
+                            .and_then(FinishReason::kind_name),
+                        matched_stop_token_id(&output),
+                        &tool_vals,
+                    );
+                    settled = text;
+                    settled.as_str()
+                } else {
+                    output.text.as_str()
+                };
                 // Split reasoning markers out of the content first (Python splits
                 // before tool-call parsing too), then parse tool calls on the clean
                 // normal text.
                 let (reasoning_text, text, answer_opened) = split_reasoning_with_answer_opened(
                     reasoning_parser.as_deref(),
                     reasoning_options,
-                    &output.text,
+                    raw_text,
                     output.stop_trimmed_token_ids(),
                 );
                 let (content, tool_calls) = parse_chat_tool_calls_with_beam_context(
@@ -955,9 +1026,9 @@ pub(crate) async fn unary_chat_response(
                         .unwrap_or_default(),
                 )
                 .await;
-                let finish_reason = match tool_calls {
-                    Some(_) => Some(OpenAIFinishReason::ToolCalls),
-                    None => finish_reason,
+                let finish_reason = match (&tool_calls, stopped(&output)) {
+                    (Some(_), true) => Some(OpenAIFinishReason::ToolCalls),
+                    _ => finish_reason,
                 };
                 (reasoning_text, content, tool_calls, finish_reason)
             }
@@ -1038,12 +1109,25 @@ pub(crate) fn chat_event_stream(
         .rendered_prefix
         .clone()
         .unwrap_or_default();
-    let answer_opened = Arc::new(
-        (0..count)
-            .map(|_| AtomicBool::new(false))
-            .collect::<Vec<_>>(),
-    );
-    let answer_opened_tx = Arc::clone(&answer_opened);
+    let beam_settlement = reasoning_options.beam_settlement.clone();
+    let settlement_tools = beam_settlement
+        .as_ref()
+        .map(|_| beam_tool_values(tools.as_deref()))
+        .unwrap_or_default();
+    let needs_answer_opened = reasoning_parser.as_deref() == Some("beam")
+        && parser.is_some()
+        && !recipe_parses
+        && (beam_constrained
+            || reasoning_options.beam_grammar_start
+                == Some(sglang_processor::BeamGrammarStart::AtAnswer));
+    let answer_opened = needs_answer_opened.then(|| {
+        Arc::new(
+            (0..count)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>(),
+        )
+    });
+    let answer_opened_tx = answer_opened.clone();
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
@@ -1051,6 +1135,10 @@ pub(crate) fn chat_event_stream(
         let mut cached_tokens = 0u32;
         let mut completion_tokens = 0u64;
         let mut reasoning_tokens_by_choice = vec![0u64; count];
+        let mut raw_outputs = beam_settlement
+            .as_ref()
+            .map(|_| vec![String::new(); count])
+            .unwrap_or_default();
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
         let mut reasoning_splitters: Vec<ReasoningStreamSplitter> =
@@ -1093,7 +1181,7 @@ pub(crate) fn chat_event_stream(
 
         let mut events = futures::stream::select_all(streams);
         while let Some((index, event)) = events.next().await {
-            let output = match event {
+            let mut output = match event {
                 CoreEvent::Delta(output) | CoreEvent::Finished(output) => output,
                 CoreEvent::Failed(error) => {
                     yield Annotated {
@@ -1106,6 +1194,23 @@ pub(crate) fn chat_event_stream(
                     continue;
                 }
             };
+            if let Some(settlement) = beam_settlement.as_ref() {
+                let raw_full = &mut raw_outputs[index];
+                raw_full.push_str(&output.text);
+                if let Some(finish_type) =
+                    output.finish_reason.as_ref().and_then(FinishReason::kind_name)
+                {
+                    let matched_id = matched_stop_token_id(&output);
+                    sglang_processor::settle_beam_stop(
+                        settlement,
+                        &mut output.text,
+                        raw_full,
+                        Some(finish_type),
+                        matched_id,
+                        &settlement_tools,
+                    );
+                }
+            }
             if prompt_tokens == 0 {
                 prompt_tokens = output.prompt_tokens.saturating_sub(prompt_stub_tokens);
             }
@@ -1131,8 +1236,10 @@ pub(crate) fn chat_event_stream(
                 // reasoning chunk first (logprobs ride it), then the content chunk.
                 let (reasoning_text, normal_text) =
                     reasoning_splitters[index].split(&output.text, output.stop_trimmed_token_ids());
-                if reasoning_splitters[index].answer_opened() {
-                    answer_opened_tx[index].store(true, Ordering::Release);
+                if let Some(flags) = answer_opened_tx.as_ref()
+                    && reasoning_splitters[index].answer_opened()
+                {
+                    flags[index].store(true, Ordering::Release);
                 }
                 let mut remaining_logprobs =
                     want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
@@ -1172,8 +1279,10 @@ pub(crate) fn chat_event_stream(
             // some parsers buffer the answer text until EOF.
             if reasoning_enabled && finish_reason.is_some() {
                 let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
-                if reasoning_splitters[index].answer_opened() {
-                    answer_opened_tx[index].store(true, Ordering::Release);
+                if let Some(flags) = answer_opened_tx.as_ref()
+                    && reasoning_splitters[index].answer_opened()
+                {
+                    flags[index].store(true, Ordering::Release);
                 }
                 if !reasoning_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
@@ -1264,7 +1373,7 @@ pub(crate) fn chat_event_stream(
             uses_tool_call_structural_tag,
             beam_constrained,
             &beam_prefix,
-            Some(answer_opened),
+            answer_opened,
             raw,
         )
     } else {
@@ -1379,6 +1488,28 @@ fn stopped(output: &CoreOutput) -> bool {
         output.finish_reason,
         Some(FinishReason::Known(FinishKind::Stop { .. }))
     )
+}
+
+fn matched_stop_token_id(output: &CoreOutput) -> Option<i64> {
+    match output.finish_reason.as_ref() {
+        Some(FinishReason::Known(FinishKind::Stop {
+            matched: Some(Matched::Token(id)),
+        })) => Some(*id),
+        _ => None,
+    }
+}
+
+fn beam_tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": t.name, "parameters": t.parameters, "strict": t.strict},
+            })
+        })
+        .collect()
 }
 
 fn serialize_chat_stream_response(response: &CreateChatCompletionStreamResponse) -> String {

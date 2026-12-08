@@ -173,9 +173,7 @@ enum RawRegionState {
 struct RawRegionScan {
     state: RawRegionState,
     tail: String,
-    #[cfg(feature = "openai")]
     content_opened: bool,
-    #[cfg(feature = "openai")]
     reasoning_closed: bool,
 }
 
@@ -203,9 +201,7 @@ fn scan_beam_regions(
     text.push_str(output);
     let mut pos = 0usize;
     let mut state = RawRegionState::Outside;
-    #[cfg(feature = "openai")]
     let mut content_opened = false;
-    #[cfg(feature = "openai")]
     let mut reasoning_closed = false;
     while pos < text.len() {
         let slice = &text[pos..];
@@ -229,10 +225,7 @@ fn scan_beam_regions(
                     }
                     Some((p, 1)) => {
                         pos += p + CONTENT_OPEN.len();
-                        #[cfg(feature = "openai")]
-                        {
-                            content_opened = true;
-                        }
+                        content_opened = true;
                         state = RawRegionState::InContent;
                     }
                     Some((p, 2)) => {
@@ -247,10 +240,7 @@ fn scan_beam_regions(
             RawRegionState::InThinking => {
                 if let Some((p, len)) = find_earliest_literal(slice, THINK_CLOSES) {
                     pos += p + len;
-                    #[cfg(feature = "openai")]
-                    {
-                        reasoning_closed = true;
-                    }
+                    reasoning_closed = true;
                     state = RawRegionState::Outside;
                 } else {
                     break;
@@ -278,9 +268,7 @@ fn scan_beam_regions(
     RawRegionScan {
         state,
         tail: text[pos..].to_owned(),
-        #[cfg(feature = "openai")]
         content_opened,
-        #[cfg(feature = "openai")]
         reasoning_closed,
     }
 }
@@ -331,19 +319,16 @@ pub(crate) fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option
     )
 }
 
-#[cfg(feature = "openai")]
 fn beam_json_output_started(prefix: &str, output: &str) -> bool {
     let empty = HashMap::new();
     scan_beam_regions(prefix, output, &empty, false).content_opened
 }
 
-#[cfg(feature = "openai")]
 fn beam_reasoning_closed(prefix: &str, output: &str) -> bool {
     let empty = HashMap::new();
     scan_beam_regions(prefix, output, &empty, false).reasoning_closed
 }
 
-#[cfg(feature = "openai")]
 fn beam_raw_open_tool_call_closer(
     prefix: &str,
     output: &str,
@@ -366,9 +351,8 @@ fn beam_raw_open_tool_call_closer(
     }
 }
 
-#[cfg(feature = "openai")]
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BeamStopSettlementConfig {
+pub struct BeamStopSettlementConfig {
     pub tool_grammar: bool,
     pub grammar_start: Option<BeamGrammarStart>,
     pub no_stop_trim: bool,
@@ -377,7 +361,6 @@ pub(crate) struct BeamStopSettlementConfig {
     pub prompt_prefix: String,
 }
 
-#[cfg(feature = "openai")]
 impl BeamStopSettlementConfig {
     pub fn active(&self) -> bool {
         self.tool_grammar || self.grammar_start.is_some()
@@ -388,8 +371,7 @@ impl BeamStopSettlementConfig {
     }
 }
 
-#[cfg(feature = "openai")]
-pub(crate) fn settle_beam_stop(
+pub fn settle_beam_stop(
     config: &BeamStopSettlementConfig,
     text: &mut String,
     full_raw_output: &str,
