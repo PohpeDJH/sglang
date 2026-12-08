@@ -442,66 +442,204 @@ impl ToolDetector for BeamToolDetector {
     }
 }
 
-/// Parser for JSON call-array fallback output (`[{"name": ..., "parameters": ...}]`)
-/// used when a required/named strict Beam tool cannot compile into XML structural tags.
+/// Incremental O(n) parser for JSON call-array fallback output
+/// (`[{"name": ..., "parameters": ...}]`) used when a forced strict Beam tool
+/// cannot compile into XML structural tags.
 #[derive(Debug, Default)]
 pub(crate) struct JsonArrayToolDetector {
     buf: String,
-    scan_pos: usize,
+    cursor: usize,
     in_array: bool,
-    emitted: i64,
+    tool_index: i64,
+    obj_start: Option<usize>,
+    depth: usize,
+    arr_depth: usize,
+    in_string: bool,
+    escaped: bool,
+    str_start: usize,
+    expecting_key: bool,
+    current_key: Option<String>,
+    name_sent: bool,
+    in_params: bool,
+    params_start: Option<usize>,
+    params_end: Option<usize>,
+    params_sent: usize,
 }
 
 fn json_call_item(index: i64, value: &Value) -> Option<ToolCallItem> {
     let obj = value.as_object()?;
     let name = obj.get("name")?.as_str()?.to_owned();
     let params = obj.get("parameters")?;
-    let parameters = crate::py::python_json(params, true);
     Some(ToolCallItem {
         tool_index: index,
         name,
-        parameters,
+        parameters: crate::py::python_json(params, true),
     })
 }
 
-fn next_complete_json_object(src: &str, mut pos: usize) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b',') {
-        pos += 1;
+impl JsonArrayToolDetector {
+    fn reset_obj(&mut self) {
+        self.obj_start = None;
+        self.depth = 0;
+        self.arr_depth = 0;
+        self.in_string = false;
+        self.escaped = false;
+        self.str_start = 0;
+        self.expecting_key = false;
+        self.current_key = None;
+        self.name_sent = false;
+        self.in_params = false;
+        self.params_start = None;
+        self.params_end = None;
+        self.params_sent = 0;
     }
-    if pos >= bytes.len() || bytes[pos] != b'{' {
-        return None;
-    }
-    let start = pos;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
+
+    fn flush_params(&mut self, calls: &mut Vec<ToolCallItem>, force: bool) {
+        if !self.name_sent || self.params_start.is_none() {
+            return;
+        }
+        let avail_end = if let Some(end) = self.params_end {
+            end
+        } else if self.in_params && (force || self.depth >= 2 || self.arr_depth >= 1) {
+            self.buf.len()
         } else {
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((start, pos + 1));
+            return;
+        };
+        if avail_end > self.params_sent {
+            calls.push(ToolCallItem {
+                tool_index: self.tool_index,
+                name: String::new(),
+                parameters: self.buf[self.params_sent..avail_end].to_owned(),
+            });
+            self.params_sent = avail_end;
+        }
+    }
+
+    fn scan(&mut self, calls: &mut Vec<ToolCallItem>) {
+        while self.cursor < self.buf.len() {
+            let b = self.buf.as_bytes()[self.cursor];
+            if !self.in_array {
+                if b == b'[' {
+                    self.in_array = true;
+                    self.cursor += 1;
+                } else if b.is_ascii_whitespace() {
+                    self.cursor += 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if self.depth == 0 {
+                if b == b'{' {
+                    self.reset_obj();
+                    self.obj_start = Some(self.cursor);
+                    self.depth = 1;
+                    self.expecting_key = true;
+                }
+                self.cursor += 1;
+                continue;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                    if self.depth == 1 && self.arr_depth == 0 {
+                        let slice = &self.buf[self.str_start..=self.cursor];
+                        if self.expecting_key {
+                            self.current_key = serde_json::from_str::<String>(slice).ok();
+                            self.expecting_key = false;
+                        } else if self.current_key.as_deref() == Some("name") {
+                            if !self.name_sent
+                                && let Ok(name) = serde_json::from_str::<String>(slice)
+                            {
+                                calls.push(ToolCallItem {
+                                    tool_index: self.tool_index,
+                                    name,
+                                    parameters: String::new(),
+                                });
+                                self.name_sent = true;
+                                self.flush_params(calls, false);
+                            }
+                        } else if self.in_params && self.params_start == Some(self.str_start) {
+                            self.params_end = Some(self.cursor + 1);
+                            self.in_params = false;
+                            self.flush_params(calls, false);
+                        }
                     }
+                }
+                self.cursor += 1;
+                continue;
+            }
+            if self.in_params && self.params_start.is_none() && !b.is_ascii_whitespace() {
+                self.params_start = Some(self.cursor);
+                self.params_sent = self.cursor;
+            }
+            match b {
+                b'"' => {
+                    self.in_string = true;
+                    self.str_start = self.cursor;
+                }
+                b'{' => self.depth += 1,
+                b'}' => {
+                    if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+                        self.params_end = Some(self.buf[..self.cursor].trim_end().len());
+                        self.in_params = false;
+                        self.flush_params(calls, false);
+                    }
+                    self.depth -= 1;
+                    if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+                        self.params_end = Some(self.cursor + 1);
+                        self.in_params = false;
+                        self.flush_params(calls, false);
+                    } else if self.depth == 0 {
+                        if !self.name_sent
+                            && let Some(start) = self.obj_start
+                            && let Ok(val) =
+                                serde_json::from_str::<Value>(&self.buf[start..=self.cursor])
+                            && let Some(item) = json_call_item(self.tool_index, &val)
+                        {
+                            calls.push(item);
+                        } else {
+                            self.flush_params(calls, false);
+                        }
+                        self.tool_index += 1;
+                        self.reset_obj();
+                        self.buf.drain(..=self.cursor);
+                        self.cursor = 0;
+                        continue;
+                    }
+                }
+                b'[' => self.arr_depth += 1,
+                b']' => {
+                    self.arr_depth = self.arr_depth.saturating_sub(1);
+                    if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+                        self.params_end = Some(self.cursor + 1);
+                        self.in_params = false;
+                        self.flush_params(calls, false);
+                    }
+                }
+                b':' if self.depth == 1 && self.arr_depth == 0 => {
+                    if self.current_key.as_deref() == Some("parameters") {
+                        self.in_params = true;
+                    }
+                }
+                b',' if self.depth == 1 && self.arr_depth == 0 => {
+                    if self.in_params {
+                        self.params_end = Some(self.buf[..self.cursor].trim_end().len());
+                        self.in_params = false;
+                        self.flush_params(calls, false);
+                    }
+                    self.expecting_key = true;
+                    self.current_key = None;
                 }
                 _ => {}
             }
+            self.cursor += 1;
         }
-        pos += 1;
     }
-    None
 }
 
 impl ToolDetector for JsonArrayToolDetector {
@@ -510,8 +648,7 @@ impl ToolDetector for JsonArrayToolDetector {
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
-        let trimmed = text.trim();
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
             return (text.to_owned(), Vec::new());
         };
         let items: Vec<ToolCallItem> = match &value {
@@ -533,37 +670,21 @@ impl ToolDetector for JsonArrayToolDetector {
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
         self.buf.push_str(text);
         let mut calls = Vec::new();
-        if !self.in_array {
-            let trimmed_start = self.buf[self.scan_pos..]
-                .find(|c: char| !c.is_whitespace())
-                .map(|off| self.scan_pos + off);
-            if let Some(pos) = trimmed_start
-                && self.buf.as_bytes()[pos] == b'['
-            {
-                self.in_array = true;
-                self.scan_pos = pos + 1;
-            }
-        }
-        if self.in_array {
-            while let Some((start, end)) = next_complete_json_object(&self.buf, self.scan_pos) {
-                if let Ok(val) = serde_json::from_str::<Value>(&self.buf[start..end])
-                    && let Some(item) = json_call_item(self.emitted, &val)
-                {
-                    calls.push(item);
-                    self.emitted += 1;
-                }
-                self.scan_pos = end;
-            }
-        }
-        if flush && self.emitted == 0 && !self.buf.trim().is_empty() {
+        self.scan(&mut calls);
+        self.flush_params(&mut calls, flush);
+        if flush && self.tool_index == 0 && !self.name_sent && !self.buf.trim().is_empty() {
             let (normal, parsed) = self.parse_non_stream(&self.buf);
             if !parsed.is_empty() {
-                self.emitted += parsed.len() as i64;
+                self.tool_index += parsed.len() as i64;
                 calls.extend(parsed);
-                return (normal, calls);
             }
             return (normal, calls);
         }
         (String::new(), calls)
+    }
+
+    #[cfg(feature = "openai")]
+    fn has_incomplete_calls(&self) -> bool {
+        self.name_sent && self.depth >= 1
     }
 }

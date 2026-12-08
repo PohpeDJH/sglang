@@ -759,9 +759,57 @@ fn effective_tool_definitions(
     Ok((definitions, has_message_tools))
 }
 
+fn validate_tool_defs(
+    tools: &[Value],
+    has_message_tools: bool,
+    is_beam: bool,
+    allow_defer_loading: bool,
+) -> Result<Vec<String>, &'static str> {
+    let mut names = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let Some(function) = tool.get("function").and_then(Value::as_object) else {
+            return Err("invalid tool definition");
+        };
+        let defer_ok = |v: Option<&Value>| {
+            v.is_none_or(|d| d.is_null() || (allow_defer_loading && d.is_boolean()))
+        };
+        let strict_ok = if is_beam {
+            function
+                .get("strict")
+                .is_none_or(|s| s.is_boolean() || s.is_null())
+        } else {
+            function.get("strict").is_none_or(|s| s == false)
+        };
+        let params = function.get("parameters");
+        let params_ok = params.is_none_or(Value::is_null)
+            || params.is_some_and(|p| {
+                (is_beam && p.is_object() && crate::schema_types::is_valid_tool_schema(p))
+                    || (!allow_defer_loading && schema_is_standard(p))
+            });
+        let well_formed = tool.get("type").is_none_or(Value::is_string)
+            && defer_ok(tool.get("defer_loading"))
+            && defer_ok(function.get("defer_loading"))
+            && strict_ok
+            && function
+                .get("description")
+                .is_none_or(|d| d.is_string() || d.is_null())
+            && params_ok;
+        let (true, Some(name)) = (well_formed, function.get("name").and_then(Value::as_str)) else {
+            return Err("invalid tool definition");
+        };
+        names.push(name.to_owned());
+    }
+    if has_message_tools {
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        if unique.len() != names.len() {
+            return Err("Tool names must be unique across request and message tools.");
+        }
+    }
+    Ok(names)
+}
+
 /// Validate `tool_choice` and tool definitions on a Beam `/v1/tokenize`
-/// chat request, matching `_validate_request` (`serving_chat.py`) without
-/// chat-lowering restrictions (e.g. accepts `defer_loading: bool`).
+/// chat request, matching `_validate_request` (`serving_chat.py`).
 pub fn validate_beam_tokenize_request(body: &Value) -> Result<(), String> {
     let Some(raw) = body.as_object() else {
         return Err("request body must be an object".into());
@@ -777,46 +825,17 @@ pub fn validate_beam_tokenize_request(body: &Value) -> Result<(), String> {
     let (mut definitions, has_message_tools) = effective_tool_definitions(raw, true)
         .map_err(|_| "tools must be a list of tool definitions")?;
     let Some(definitions) = definitions.as_mut() else {
-        beam::validate_tool_choice(&beam_choice, None).map_err(|_| "invalid tool_choice")?;
-        return Ok(());
+        return beam::validate_tool_choice(&beam_choice, None)
+            .map_err(|_| "invalid tool_choice".to_owned());
     };
-    let mut names = Vec::with_capacity(definitions.len());
     for tool in definitions.iter_mut() {
         if let Some(params) = tool.pointer_mut("/function/parameters")
             && !params.is_null()
         {
             crate::schema_types::prepare_tool_schema(params);
-            if !params.is_object() || !crate::schema_types::is_valid_tool_schema(params) {
-                return Err("invalid tool parameters schema".into());
-            }
-        }
-        let Some(function) = tool.get("function").and_then(Value::as_object) else {
-            return Err("invalid tool definition".into());
-        };
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool
-                .get("defer_loading")
-                .is_none_or(|d| d.is_boolean() || d.is_null())
-            && function
-                .get("defer_loading")
-                .is_none_or(|d| d.is_boolean() || d.is_null())
-            && function
-                .get("strict")
-                .is_none_or(|s| s.is_boolean() || s.is_null())
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null());
-        let (true, Some(name)) = (well_formed, function.get("name").and_then(Value::as_str)) else {
-            return Err("invalid tool definition".into());
-        };
-        names.push(name.to_owned());
-    }
-    if has_message_tools {
-        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-        if unique.len() != names.len() {
-            return Err("Tool names must be unique across request and message tools.".into());
         }
     }
+    let names = validate_tool_defs(definitions, has_message_tools, true, true)?;
     beam::validate_tool_choice(&beam_choice, Some(&names))
         .map_err(|_| "invalid tool_choice".to_owned())
 }
@@ -842,40 +861,8 @@ fn request_tools(
         }
         return Ok(None);
     };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let strict_ok = if is_beam {
-            function
-                .get("strict")
-                .is_none_or(|s| s.is_boolean() || s.is_null())
-        } else {
-            function.get("strict").is_none_or(|s| s == false)
-        };
-        let params_ok = function["parameters"].is_null()
-            || (is_beam
-                && function["parameters"].is_object()
-                && crate::schema_types::is_valid_tool_schema(&function["parameters"]))
-            || schema_is_standard(&function["parameters"]);
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("defer_loading").is_none_or(Value::is_null)
-            && strict_ok
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && params_ok;
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name.to_owned());
-    }
-    if has_message_tools {
-        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-        if unique.len() != names.len() {
-            return Err(Unsupported("invalid_request"));
-        }
-    }
+    let names = validate_tool_defs(tools, has_message_tools, is_beam, false)
+        .map_err(|_| Unsupported("tool_definition"))?;
     if is_beam {
         beam::validate_tool_choice(beam_choice, Some(&names))?;
     }

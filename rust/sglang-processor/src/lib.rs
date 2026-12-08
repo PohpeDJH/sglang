@@ -40,7 +40,10 @@ pub use beam_format::{
     validate_beam_response_template,
 };
 #[cfg(feature = "openai")]
-pub use beam_format::{REASONING_IN_GRAMMAR_KEY, beam_json_answer_grammar, beam_json_param_keys};
+pub use beam_format::{
+    BeamGrammarInput, BeamGrammarPlan, BeamToolChoice, REASONING_IN_GRAMMAR_KEY,
+    beam_json_param_keys, plan_beam_grammar,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -58,7 +61,8 @@ pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
     GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    parse_tool_calls_with_beam_context, split_reasoning, split_reasoning_with_answer_opened,
+    tool_call_stream, tool_call_stream_with_beam_context, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
     Json, Router,
@@ -29,7 +30,8 @@ use sglang_processor::openai::ChatModel;
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
     GEMMA4_REASONING_START, ReasoningOptions, ReasoningStreamSplitter, dynamo_tool_choice,
-    is_gemma4_reasoning_parser, split_reasoning, tool_call_id, tool_call_stream,
+    is_gemma4_reasoning_parser, split_reasoning_with_answer_opened, tool_call_id,
+    tool_call_stream_with_beam_context,
 };
 
 use super::super::auth::DeclaredRoute;
@@ -37,7 +39,9 @@ use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
-use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
+use super::tools::{
+    apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls_with_beam_context,
+};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
     contains_media, error_payload, indexed_decode_stream, model_error, openai_error,
@@ -257,27 +261,10 @@ async fn chat_completions(
             false,
         );
     }
-    let json_response_format = matches!(
-        request.response_format,
-        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-    );
-    if is_beam_tools
-        && json_response_format
-        && matches!(
-            tool_choice,
-            DynamoToolChoice::Required | DynamoToolChoice::Named(_)
-        )
-    {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "tool_choice cannot be combined with response_format",
-            false,
-        );
-    }
     let sampling_parser = (tools_enabled && !is_beam_tools)
         .then(|| state.server_args.tool_call_parser.clone())
         .flatten();
-    let mut parser = (tools_enabled && !(is_beam_tools && json_response_format))
+    let mut parser = tools_enabled
         .then(|| state.server_args.tool_call_parser.clone())
         .flatten();
     if tools_enabled && !is_beam_tools && parser.is_none() {
@@ -364,60 +351,83 @@ async fn chat_completions(
     }
 
     let is_beam_reasoning = reasoning_parser.as_deref() == Some("beam");
-    let rendered_prefix =
-        is_beam_reasoning.then(|| format!("{}{}", rendered.prompt.as_str(), rendered.continuation));
+    let rendered_prefix = (is_beam_reasoning || is_beam_tools)
+        .then(|| format!("{}{}", rendered.prompt.as_str(), rendered.continuation));
     let mut beam_grammar_start = None;
     let mut beam_constrained = false;
-    if is_beam_reasoning
-        && sampling.structural_tag.is_none()
-        && let Some(schema) = sampling.json_schema.clone().filter(|s| !s.is_empty())
-    {
-        if force_reasoning == Some(false) {
-            beam_grammar_start = Some(sglang_processor::BeamGrammarStart::FromStart);
-        } else {
-            let beam_tools: Vec<(&str, Option<&Value>, bool)> = if tools_enabled && is_beam_tools {
-                tools_slice
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.name.as_str(),
-                            t.parameters.as_ref(),
-                            t.strict.unwrap_or(false),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            match sglang_processor::beam_json_answer_grammar(
-                &schema,
-                &beam_tools,
-                request.parallel_tool_calls.unwrap_or(true),
-                rendered_prefix.as_deref().unwrap_or_default(),
-            ) {
-                Ok(Some((tag, from_start))) => {
-                    sampling.json_schema = None;
-                    sampling.structural_tag = Some(tag);
-                    beam_grammar_start = Some(sglang_processor::BeamGrammarStart::AtAnswer);
-                    beam_constrained = true;
-                    if tools_enabled && is_beam_tools {
-                        parser = state.server_args.tool_call_parser.clone();
-                    }
-                    if from_start {
-                        sampling.custom_params.get_or_insert_default().insert(
-                            sglang_processor::REASONING_IN_GRAMMAR_KEY.into(),
-                            crate::message::sampling::CustomParamValue::Bool(true),
-                        );
-                    }
-                }
-                Ok(None) => {
-                    beam_grammar_start = Some(sglang_processor::BeamGrammarStart::AfterReasoning);
-                }
-                Err(error) => {
-                    return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
-                }
-            }
+    let mut clear_require_reasoning = false;
+    if is_beam_reasoning || is_beam_tools {
+        if is_beam_reasoning || (is_beam_tools && tools_enabled) {
+            sampling.spaces_between_special_tokens = false;
         }
+        let beam_tools: Vec<(&str, Option<&Value>, bool)> = if tools_enabled && is_beam_tools {
+            tools_slice
+                .iter()
+                .map(|t| {
+                    (
+                        t.name.as_str(),
+                        t.parameters.as_ref(),
+                        t.strict.unwrap_or(false),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let beam_choice = match &tool_choice {
+            DynamoToolChoice::Auto => sglang_processor::BeamToolChoice::Auto,
+            DynamoToolChoice::None => sglang_processor::BeamToolChoice::None,
+            DynamoToolChoice::Required => sglang_processor::BeamToolChoice::Required,
+            DynamoToolChoice::Named(name) => sglang_processor::BeamToolChoice::Named(name.clone()),
+        };
+        let has_other_constraint = [
+            sampling.regex.as_deref(),
+            sampling.ebnf.as_deref(),
+            sampling.structural_tag.as_deref(),
+        ]
+        .into_iter()
+        .any(|v| v.is_some_and(|s| !s.is_empty()));
+        let plan = match sglang_processor::plan_beam_grammar(&sglang_processor::BeamGrammarInput {
+            is_beam_reasoning,
+            is_beam_tools,
+            thinking: force_reasoning == Some(true),
+            prompt_prefix: rendered_prefix.as_deref().unwrap_or_default(),
+            tools: &beam_tools,
+            tool_choice: &beam_choice,
+            parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
+            enable_turn_grammar: state.server_args.grammar_backend.as_deref() == Some("xgrammar")
+                && state.server_args.enable_response_template_turn_grammar,
+            existing_json_schema: sampling.json_schema.as_deref(),
+            has_other_constraint,
+        }) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+            }
+        };
+        if plan.clear_json_schema {
+            sampling.json_schema = None;
+        }
+        if let Some(schema) = plan.json_schema {
+            sampling.json_schema = Some(schema);
+        }
+        if let Some(tag) = plan.structural_tag {
+            sampling.structural_tag = Some(tag);
+        }
+        if plan.reasoning_in_grammar {
+            sampling.custom_params.get_or_insert_default().insert(
+                sglang_processor::REASONING_IN_GRAMMAR_KEY.into(),
+                crate::message::sampling::CustomParamValue::Bool(true),
+            );
+        }
+        if plan.json_call_array {
+            parser = Some("__beam_json_array".into());
+        } else if plan.skip_tool_extraction {
+            parser = None;
+        }
+        beam_grammar_start = plan.grammar_start;
+        beam_constrained = plan.constrained;
+        clear_require_reasoning = plan.clear_require_reasoning;
     }
     let beam_json_keys = if beam_constrained && is_beam_tools {
         let defs: Vec<Value> = tools_slice
@@ -425,7 +435,7 @@ async fn chat_completions(
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
-                    "function": {"name": t.name, "parameters": t.parameters},
+                    "function": {"name": t.name, "parameters": t.parameters, "strict": t.strict},
                 })
             })
             .collect();
@@ -507,7 +517,8 @@ async fn chat_completions(
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
-            require_reasoning: reasoning_options.force_reasoning == Some(true),
+            require_reasoning: reasoning_options.force_reasoning == Some(true)
+                && !clear_require_reasoning,
             mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),
@@ -926,17 +937,22 @@ pub(crate) async fn unary_chat_response(
                 // Split reasoning markers out of the content first (Python splits
                 // before tool-call parsing too), then parse tool calls on the clean
                 // normal text.
-                let (reasoning_text, text) = split_reasoning(
+                let (reasoning_text, text, answer_opened) = split_reasoning_with_answer_opened(
                     reasoning_parser.as_deref(),
                     reasoning_options,
                     &output.text,
                     output.stop_trimmed_token_ids(),
                 );
-                let (content, tool_calls) = parse_chat_tool_calls(
+                let (content, tool_calls) = parse_chat_tool_calls_with_beam_context(
                     text,
-                    tool_parser.as_deref(),
+                    tool_parser.as_deref().filter(|_| !answer_opened),
                     tools.as_deref(),
                     parallel_tool_calls,
+                    reasoning_options.beam_constrained,
+                    reasoning_options
+                        .rendered_prefix
+                        .as_deref()
+                        .unwrap_or_default(),
                 )
                 .await;
                 let finish_reason = match tool_calls {
@@ -1017,6 +1033,17 @@ pub(crate) fn chat_event_stream(
         }
     };
     let recipe_parses = deepseek.is_some();
+    let beam_constrained = reasoning_options.beam_constrained;
+    let beam_prefix = reasoning_options
+        .rendered_prefix
+        .clone()
+        .unwrap_or_default();
+    let answer_opened = Arc::new(
+        (0..count)
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>(),
+    );
+    let answer_opened_tx = Arc::clone(&answer_opened);
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
@@ -1104,6 +1131,9 @@ pub(crate) fn chat_event_stream(
                 // reasoning chunk first (logprobs ride it), then the content chunk.
                 let (reasoning_text, normal_text) =
                     reasoning_splitters[index].split(&output.text, output.stop_trimmed_token_ids());
+                if reasoning_splitters[index].answer_opened() {
+                    answer_opened_tx[index].store(true, Ordering::Release);
+                }
                 let mut remaining_logprobs =
                     want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 if !reasoning_text.is_empty() {
@@ -1142,6 +1172,9 @@ pub(crate) fn chat_event_stream(
             // some parsers buffer the answer text until EOF.
             if reasoning_enabled && finish_reason.is_some() {
                 let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
+                if reasoning_splitters[index].answer_opened() {
+                    answer_opened_tx[index].store(true, Ordering::Release);
+                }
                 if !reasoning_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
                         index: u32::try_from(index).unwrap_or(u32::MAX),
@@ -1224,11 +1257,14 @@ pub(crate) fn chat_event_stream(
     let parsed: std::pin::Pin<
         Box<dyn futures::Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>,
     > = if let Some(parser) = parser.filter(|_| !recipe_parses) {
-        tool_call_stream(
+        tool_call_stream_with_beam_context(
             &parser,
             tool_choice,
             tools,
             uses_tool_call_structural_tag,
+            beam_constrained,
+            &beam_prefix,
+            Some(answer_opened),
             raw,
         )
     } else {
